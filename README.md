@@ -275,3 +275,8 @@ not contain one.
 
 Without nested virtualization Xen still runs PV guests, but HVM and PVH guests
 are not available.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Xen and the Linux kernel are downloaded during the
+build and keep their own licenses (GPLv2).
