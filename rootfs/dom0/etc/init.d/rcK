@@ -1,0 +1,9 @@
+#!/bin/sh
+# Dom0 shutdown. Take the guest down first, then let Xen power off.
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+lab down 2>/dev/null
+lab gateway stop 2>/dev/null
+sync
+umount /results 2>/dev/null

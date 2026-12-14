@@ -1,0 +1,42 @@
+#!/bin/sh
+# Dom0 boot: mounts, Xen daemons, bridge, CAN bus, then the guest.
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+. /etc/lab.conf
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+hostname dom0
+
+while read -r mod; do
+    modprobe "$mod" || echo "rcS: cannot load $mod"
+done < /etc/modules
+
+# Xen daemons. On a normal distro the xencommons service does this.
+mount -t xenfs xenfs /proc/xen
+mkdir -p /run/xen /run/xenstored /run/lab /var/log/lab /var/lock
+xenstored --pid-file /run/xenstored.pid
+/usr/lib/xen/bin/xen-init-dom0
+xenconsoled --pid-file /run/xenconsoled.pid
+
+# Guest vifs get plugged into this bridge.
+ip link set lo up
+brctl addbr "$BRIDGE"
+ip addr add "$DOM0_IP/$NET_PREFIX" dev "$BRIDGE"
+ip link set "$BRIDGE" up
+
+# Dom0's own CAN bus.
+ip link add dev "$CAN_IF" type vcan
+ip link set "$CAN_IF" up
+
+# Results go to the host through virtio-9p, if QEMU provides the share.
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 results /results 2>/dev/null ||
+    echo "rcS: no results share, writing to the initramfs"
+
+lab gateway start
+lab up || echo "rcS: guest failed to start, see 'xl dmesg'"

@@ -1,0 +1,51 @@
+#!/bin/sh
+# DomU boot. Dom0 put our network settings and ports into xenstore before
+# unpausing us, so read them from there.
+
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mkdir -p /var/log/lab
+
+while read -r mod; do
+    modprobe "$mod" || echo "rcS: cannot load $mod"
+done < /etc/modules
+
+domid=$(xenstore-read domid)
+setting() {
+    xenstore-read "lab/$1"
+}
+
+ip_cidr=$(setting ip)
+dom0_ip=$(setting dom0_ip)
+gw_port=$(setting gw_port)
+agent_port=$(setting agent_port)
+netlat_port=$(setting netlat_port)
+hostname ecu
+
+ip link set lo up
+ip addr add "$ip_cidr" dev eth0
+ip link set eth0 up
+
+ip link add dev vcan0 type vcan
+ip link set vcan0 up
+
+start() {
+    name=$1
+    shift
+    setsid "$@" </dev/null >"/var/log/lab/$name.log" 2>&1 &
+}
+
+# No filtering on this side. Dom0 decides what gets through.
+start cangw    cangw --can vcan0 --listen "$gw_port" --peer "$dom0_ip:$gw_port"
+start ecusim   ecusim --can vcan0
+start netlat   netlat -s -l "$netlat_port"
+start vchanlat vchanlat -s -d 0 -p "/local/domain/$domid/data/vchan"
+start labagent labagent -l "${ip_cidr%/*}:$agent_port"
+
+xenstore-write lab/state ready

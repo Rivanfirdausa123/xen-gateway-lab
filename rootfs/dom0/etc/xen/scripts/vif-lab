@@ -1,0 +1,22 @@
+#!/bin/sh
+# libxl runs this when a guest network interface comes or goes:
+#   vif-lab online|offline
+# $vif and $XENBUS_PATH are set in the environment. All it does is plug the
+# backend interface into the bridge from the vif config.
+# The stock vif-bridge script needs bash, which this rootfs doesn't have.
+
+bridge=$(xenstore-read "$XENBUS_PATH/bridge" 2>/dev/null)
+bridge=${bridge:-xenbr0}
+
+case $1 in
+    online|add)
+        brctl addif "$bridge" "$vif" &&
+        ip link set dev "$vif" up &&
+        xenstore-write "$XENBUS_PATH/hotplug-status" connected
+        ;;
+    offline|remove)
+        ip link set dev "$vif" down 2>/dev/null
+        brctl delif "$bridge" "$vif" 2>/dev/null
+        ;;
+esac
+exit 0

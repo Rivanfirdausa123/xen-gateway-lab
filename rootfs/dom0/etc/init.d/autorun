@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs once after boot. If the Dom0 command line has labmode=bench, run the
+# test suite and power off when it's done.
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+for arg in $(cat /proc/cmdline); do
+    case $arg in
+        labmode=*) mode=${arg#labmode=} ;;
+        labduration=*) export LAB_DURATION=${arg#labduration=} ;;
+        labcount=*) export LAB_COUNT=${arg#labcount=} ;;
+    esac
+done
+
+case ${mode:-shell} in
+    bench)
+        lab-bench /results
+        poweroff
+        ;;
+    *)
+        echo
+        echo "Xen lab ready. Try: lab status, canmon, lab exec uname -a, lab console"
+        ;;
+esac

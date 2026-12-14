@@ -1,0 +1,124 @@
+#!/bin/sh
+# lab - start, stop and inspect the ECU guest and the CAN gateway.
+set -eu
+. /etc/lab.conf
+
+usage() {
+    cat <<EOF
+usage: lab COMMAND [ARGS]
+
+  up [KEY=VALUE...]       create the ECU guest; arguments override $DOMU_CFG
+  down                    destroy the ECU guest
+  restart [KEY=VALUE...]  down + up
+  status                  domains, vCPU placement and gateway counters
+  gateway start|stop      CAN gateway between $CAN_IF and the guest
+  exec COMMAND...         run a shell command in the guest
+  console                 attach to the guest console (leave with Ctrl-])
+EOF
+}
+
+domid() {
+    xl domid "$DOMU_NAME" 2>/dev/null
+}
+
+wait_ready() {
+    path=/local/domain/$1/lab/state
+    tries=0
+    while [ "$(xenstore-read "$path" 2>/dev/null)" != ready ]; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 300 ]; then
+            echo "lab: guest did not report ready within 30 s" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
+# Create the guest paused, drop its settings into xenstore, then let it
+# run. The guest picks the settings up from xenstore while booting.
+guest_up() {
+    if domid >/dev/null; then
+        echo "lab: $DOMU_NAME is already running" >&2
+        return 0
+    fi
+
+    xl create -q -p "$DOMU_CFG" "$@"
+    id=$(domid)
+    base=/local/domain/$id/lab
+
+    xenstore-write \
+        "$base/ip" "$DOMU_IP/$NET_PREFIX" \
+        "$base/dom0_ip" "$DOM0_IP" \
+        "$base/gw_port" "$GW_PORT" \
+        "$base/agent_port" "$AGENT_PORT" \
+        "$base/netlat_port" "$NETLAT_PORT" \
+        "$base/state" configured
+    # Make the guest the owner so it can read these and write its state.
+    xenstore-chmod -r "$base" "n$id"
+
+    xl unpause "$DOMU_NAME"
+    wait_ready "$id"
+    echo "lab: $DOMU_NAME up as domain $id"
+}
+
+guest_down() {
+    domid >/dev/null || return 0
+    xl destroy "$DOMU_NAME"
+    # Give the backend a moment to remove the vif before we start again.
+    tries=0
+    while domid >/dev/null && [ "$tries" -lt 50 ]; do
+        sleep 0.1
+        tries=$((tries + 1))
+    done
+}
+
+gateway_start() {
+    if [ -f "$GW_PIDFILE" ] && kill -0 "$(cat "$GW_PIDFILE")" 2>/dev/null; then
+        return 0
+    fi
+    setsid cangw \
+        --can "$CAN_IF" --listen "$GW_PORT" --peer "$DOMU_IP:$GW_PORT" \
+        --to-can "$GW_TO_CAN" --to-net "$GW_TO_NET" \
+        --rate "$GW_RATE" --timeout "$GW_TIMEOUT_MS" \
+        --stats-file "$GW_STATS" --period 500 \
+        </dev/null >/dev/null 2>>"$GW_LOG" &
+    echo $! > "$GW_PIDFILE"
+}
+
+gateway_stop() {
+    [ -f "$GW_PIDFILE" ] || return 0
+    kill "$(cat "$GW_PIDFILE")" 2>/dev/null || true
+    rm -f "$GW_PIDFILE"
+}
+
+status() {
+    xl list
+    echo
+    xl vcpu-list
+    echo
+    if [ -f "$GW_STATS" ]; then
+        echo "gateway: $(cat "$GW_STATS")"
+    else
+        echo "gateway: not running"
+    fi
+}
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+
+case $cmd in
+    up)       guest_up "$@" ;;
+    down)     guest_down ;;
+    restart)  guest_down; guest_up "$@" ;;
+    status)   status ;;
+    gateway)
+        case ${1:-} in
+            start) gateway_start ;;
+            stop)  gateway_stop ;;
+            *)     usage; exit 1 ;;
+        esac
+        ;;
+    exec)     exec labagent -c "$DOMU_IP:$AGENT_PORT" "$@" ;;
+    console)  exec xl console "$DOMU_NAME" ;;
+    *)        usage; exit 1 ;;
+esac

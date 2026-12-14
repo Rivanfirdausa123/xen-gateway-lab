@@ -1,0 +1,334 @@
+#!/bin/sh
+# lab-bench - run all tests and write the results as CSV files.
+#
+#   lab-bench [OUTDIR]
+#
+# domstat logs per-domain CPU usage for the whole run, and phases.csv says
+# when each test started and ended.
+#
+# LAB_DURATION is the length of each measurement in seconds, LAB_COUNT the
+# number of probes per latency test.
+
+. /etc/lab.conf
+
+OUT=${1:-/results}
+DUR=${LAB_DURATION:-10}
+COUNT=${LAB_COUNT:-5000}
+SUMMARY_HEADER="n,lost,min_us,mean_us,p50_us,p90_us,p99_us,p999_us,max_us"
+
+mkdir -p "$OUT"
+
+log() {
+    echo "[bench $(uptime_s)] $*"
+}
+
+uptime_s() {
+    cut -d' ' -f1 /proc/uptime
+}
+
+agent() {
+    labagent -c "$DOMU_IP:$AGENT_PORT" "$@"
+}
+
+guest_alive() {
+    [ "$(timeout 3 labagent -c "$DOMU_IP:$AGENT_PORT" echo ok 2>/dev/null)" = ok ]
+}
+
+ensure_guest() {
+    guest_alive && return 0
+    log "guest not responding, recreating it"
+    lab restart
+}
+
+phase() {
+    if [ -n "${PHASE:-}" ]; then
+        echo "$PHASE,$PHASE_START,$(uptime_s)" >> "$OUT/phases.csv"
+    fi
+    PHASE=${1:-}
+    PHASE_START=$(uptime_s)
+    [ -n "$PHASE" ] && log "phase: $PHASE"
+    return 0
+}
+
+# The measurement tools print "n=.. lost=.. min=..". Turn that into CSV.
+summary_csv() {
+    awk '
+        {
+            for (i = 1; i <= NF; i++)
+                if (split($i, kv, "=") == 2)
+                    v[kv[1]] = kv[2]
+        }
+        END {
+            split("n lost min mean p50 p90 p99 p999 max", keys, " ")
+            for (i = 1; i <= 9; i++)
+                printf "%s%s", v[keys[i]], (i < 9 ? "," : "\n")
+        }'
+}
+
+# kv KEY LINE: pick one value out of a "key=value key=value" line.
+kv() {
+    echo "$2" | tr ' ' '\n' | sed -n "s/^$1=//p"
+}
+
+xen_free_kib() {
+    domstat -f
+}
+
+xen_free_mib() {
+    echo $(( $(xen_free_kib) / 1024 ))
+}
+
+guest_meminfo_mib() {
+    agent "cat /proc/meminfo" | awk -v key="$1:" '$1 == key { printf "%.1f", $2 / 1024 }'
+}
+
+dom0_avail_kib() {
+    awk '/^MemAvailable:/ { print $2 }' /proc/meminfo
+}
+
+guest_state() {
+    flags=$(xl list "$DOMU_NAME" 2>/dev/null | awk 'NR == 2 { print $5 }')
+    case $flags in
+        "")  echo absent ;;
+        *c*) echo crashed ;;
+        *)   echo alive ;;
+    esac
+}
+
+# Run schedlat in the guest and fetch its samples into OUTDIR/<name>.csv.
+guest_schedlat() {
+    agent "schedlat -d $DUR -o /tmp/schedlat.csv" | summary_csv
+    agent "cat /tmp/schedlat.csv" > "$OUT/$1.csv"
+}
+
+# CPU scheduling latency.
+test_sched() {
+    phase sched
+    echo "scenario,domain,$SUMMARY_HEADER" > "$OUT/sched.csv"
+
+    log "dom0, idle"
+    echo "dom0_idle,dom0,$(schedlat -d "$DUR" -o "$OUT/sched_dom0_idle.csv" | summary_csv)" \
+        >> "$OUT/sched.csv"
+
+    log "domu pinned to pCPU 1"
+    echo "domu_pinned,domu,$(guest_schedlat sched_domu_pinned)" >> "$OUT/sched.csv"
+
+    log "domu free to run on any pCPU"
+    xl vcpu-pin "$DOMU_NAME" all all
+    echo "domu_floating,domu,$(guest_schedlat sched_domu_floating)" >> "$OUT/sched.csv"
+    xl vcpu-pin "$DOMU_NAME" all 1
+}
+
+# CPU contention. Dom0 burns CPU while the guest measures its wake-up
+# latency and how much work it still gets done.
+contention_run() {
+    scenario=$1 dom0_cpu=$2 load=$3 weight=$4
+
+    xl vcpu-pin Domain-0 0 "$dom0_cpu"
+    xl sched-credit2 -d "$DOMU_NAME" -w "$weight" >/dev/null
+    log "contention: $scenario"
+
+    # First the latency, with Dom0 spinning in the background.
+    if [ "$load" = yes ]; then
+        loadgen -c 1 >/dev/null &
+        load_pid=$!
+        sleep 1
+    fi
+    lat=$(guest_schedlat "contention_$scenario")
+    if [ "$load" = yes ]; then
+        kill "$load_pid"
+        wait "$load_pid" 2>/dev/null
+    fi
+
+    # Then throughput. Both domains spin for the same window, so comparing
+    # the two rates shows how the scheduler split the CPU.
+    dom0_mops=
+    if [ "$load" = yes ]; then
+        loadgen -c 1 -t "$DUR" > /tmp/dom0_load.txt &
+        load_pid=$!
+    fi
+    domu_mops=$(kv mops "$(agent "loadgen -c 1 -t $DUR" | tail -n 1)")
+    if [ "$load" = yes ]; then
+        wait "$load_pid"
+        dom0_mops=$(kv mops "$(tail -n 1 /tmp/dom0_load.txt)")
+    fi
+
+    echo "$scenario,$dom0_cpu,$weight,$lat,$domu_mops,$dom0_mops" >> "$OUT/contention.csv"
+    xl vcpu-pin Domain-0 0 0
+    xl sched-credit2 -d "$DOMU_NAME" -w 256 >/dev/null
+}
+
+test_contention() {
+    phase contention
+    echo "scenario,dom0_pcpu,domu_weight,$SUMMARY_HEADER,domu_mops,dom0_mops" \
+        > "$OUT/contention.csv"
+
+    contention_run no_load        0 no  256
+    contention_run separate_pcpu  0 yes 256
+    contention_run shared_pcpu    1 yes 256
+    contention_run shared_weight4 1 yes 1024
+}
+
+# Round trip between Dom0 and the guest: UDP, CAN via the gateway, vchan.
+test_netlat() {
+    phase netlat
+    id=$(xl domid "$DOMU_NAME")
+    echo "path,$SUMMARY_HEADER" > "$OUT/netlat.csv"
+
+    log "udp over vif/bridge"
+    echo "udp,$(netlat -c "$DOMU_IP:$NETLAT_PORT" -n "$COUNT" -o "$OUT/net_udp.csv" | summary_csv)" \
+        >> "$OUT/netlat.csv"
+
+    log "can through both gateway endpoints"
+    echo "can_gateway,$(canlat -i "$CAN_IF" -n "$COUNT" -o "$OUT/net_can.csv" | summary_csv)" \
+        >> "$OUT/netlat.csv"
+
+    log "vchan shared memory"
+    echo "vchan,$(vchanlat -d "$id" -p "/local/domain/$id/data/vchan" -n "$COUNT" \
+        -o "$OUT/net_vchan.csv" | summary_csv)" >> "$OUT/netlat.csv"
+}
+
+# Memory. How much more than its configured RAM a guest costs, plus
+# a ballooning run.
+test_memory() {
+    phase memory
+    echo "domu_mib,consumed_kib,overhead_kib,guest_total_mib,guest_avail_mib" \
+        > "$OUT/memory.csv"
+
+    for mem in 96 128 192 256; do
+        log "memory overhead, guest with $mem MiB"
+        lab down
+        sleep 1
+        before=$(xen_free_kib)
+        lab up memory="$mem" maxmem="$mem" >/dev/null
+        sleep 1
+        consumed=$((before - $(xen_free_kib)))
+        echo "$mem,$consumed,$((consumed - mem * 1024)),$(guest_meminfo_mib MemTotal),$(guest_meminfo_mib MemAvailable)" \
+            >> "$OUT/memory.csv"
+    done
+
+    log "ballooning between 64 and 256 MiB"
+    lab down
+    lab up memory=128 maxmem=256 >/dev/null
+    echo "step,target_mib,xl_mib,guest_total_mib" > "$OUT/balloon.csv"
+    step=0
+    for target in 128 256 192 96 64 128; do
+        xl mem-set "$DOMU_NAME" "${target}m"
+        sleep 3
+        xl_mib=$(xl list "$DOMU_NAME" | awk 'NR == 2 { print $3 }')
+        echo "$step,$target,$xl_mib,$(guest_meminfo_mib MemTotal)" >> "$OUT/balloon.csv"
+        step=$((step + 1))
+    done
+
+    echo "process,rss_kib" > "$OUT/dom0_memory.csv"
+    for p in xenstored xenconsoled cangw; do
+        pid=$(pidof "$p" | cut -d' ' -f1)
+        [ -n "$pid" ] && echo "$p,$(awk '/^VmRSS:/ { print $2 }' "/proc/$pid/status")" \
+            >> "$OUT/dom0_memory.csv"
+    done
+    awk '/^(MemTotal|MemAvailable):/ { sub(":", "", $1); print "dom0_" $1 "," $2 }' \
+        /proc/meminfo >> "$OUT/dom0_memory.csv"
+
+    lab restart >/dev/null
+}
+
+# Fault isolation. Break something in the guest and watch whether Dom0
+# notices: its own latency, its memory and the gateway counters.
+last_peer_down_after() {
+    sed -n 's/^\[ *\([0-9.]*\)\] cangw: peer down.*/\1/p' "$GW_LOG" |
+        awk -v t="$1" '$1 >= t { print; exit }'
+}
+
+fault_run() {
+    scenario=$1 fault=${2:-}
+    ensure_guest
+
+    gw_before=$(cat "$GW_STATS")
+    mem_before=$(dom0_avail_kib)
+    xen_before=$(xen_free_mib)
+
+    log "fault: $scenario"
+    schedlat -d "$DUR" -o "$OUT/fault_$scenario.csv" > /tmp/fault_lat.txt &
+    lat_pid=$!
+    sleep 1
+
+    t_inject=$(uptime_s)
+    # The guest-side timeout is what actually ends the fault. The outer one
+    # is only there in case the guest stops answering.
+    if [ -n "$fault" ]; then
+        timeout "$DUR" labagent -c "$DOMU_IP:$AGENT_PORT" \
+            "timeout $((DUR - 2)) $fault" >/dev/null 2>&1 &
+    fi
+    wait "$lat_pid"
+
+    gw_after=$(cat "$GW_STATS")
+    mem_after=$(dom0_avail_kib)
+    xen_after=$(xen_free_mib)
+    state=$(guest_state)
+
+    to_can=$(( $(kv to_can "$gw_after") - $(kv to_can "$gw_before") ))
+    drop_rate=$(( $(kv drop_rate "$gw_after") - $(kv drop_rate "$gw_before") ))
+    drop_filter=$(( $(kv drop_filter "$gw_after") - $(kv drop_filter "$gw_before") ))
+
+    detect_ms=
+    t_down=$(last_peer_down_after "$t_inject")
+    [ -n "$t_down" ] && detect_ms=$(awk -v a="$t_down" -v b="$t_inject" 'BEGIN { printf "%.0f", (a - b) * 1000 }')
+
+    recover_ms=
+    if [ "$state" = absent ] || [ "$state" = crashed ]; then
+        t0=$(uptime_s)
+        lab restart >/dev/null
+        recover_ms=$(awk -v a="$(uptime_s)" -v b="$t0" 'BEGIN { printf "%.0f", (a - b) * 1000 }')
+    fi
+
+    echo "$scenario,$(summary_csv < /tmp/fault_lat.txt),$((mem_after - mem_before)),$((xen_after - xen_before)),$to_can,$drop_rate,$drop_filter,$state,$detect_ms,$recover_ms" \
+        >> "$OUT/fault.csv"
+    sleep 1
+}
+
+test_fault() {
+    phase fault
+    echo "scenario,$SUMMARY_HEADER,dom0_mem_delta_kib,xen_free_delta_mib,gw_to_can,gw_drop_rate,gw_drop_filter,guest_state,detect_ms,recover_ms" \
+        > "$OUT/fault.csv"
+
+    fault_run baseline
+    fault_run cpu_hog      "loadgen -c 4"
+    fault_run memory_hog   "loadgen -c 0 -m 1024"
+    fault_run can_flood    "ecusim --flood"
+    fault_run spoofed_ids  "ecusim --flood --id 0x0a0"
+    fault_run kernel_crash "sh -c 'echo c > /proc/sysrq-trigger'"
+    ensure_guest
+}
+
+main() {
+    log "writing results to $OUT (duration ${DUR}s, ${COUNT} probes)"
+    rm -f "$OUT"/*.csv "$OUT"/*.txt
+    echo "phase,start_s,end_s" > "$OUT/phases.csv"
+
+    {
+        echo "== uname"; uname -a
+        echo "== dom0 cmdline"; cat /proc/cmdline
+        echo "== xl info"; xl info
+        echo "== xl list"; xl list
+        echo "== xl vcpu-list"; xl vcpu-list
+    } > "$OUT/system.txt" 2>&1
+
+    domstat -i 250 -o "$OUT/cpu.csv" &
+    domstat_pid=$!
+
+    ensure_guest
+    test_sched
+    test_contention
+    test_netlat
+    test_memory
+    test_fault
+    phase
+
+    kill "$domstat_pid"
+    wait "$domstat_pid" 2>/dev/null
+    cp "$GW_LOG" "$OUT/gateway.log"
+    sync
+    log "done"
+}
+
+main
